@@ -127,6 +127,72 @@ validate_hostname() {
     return 0
 }
 
+# Write a service's client authorization keys from HSAUTH_<SERVICE_NAME>.
+# One client per line: <client-name>:<base32 x25519 public key>
+# (the key may also be given as descriptor:x25519:<key>). Blank lines and
+# lines starting with # are skipped. The variable is the complete list: .auth
+# files left from an earlier start are removed, so a client dropped from the
+# list loses access. Unset or empty: authorized_clients is left untouched.
+write_client_auth() {
+    local service_name=$1
+    local service_dir=$2
+    local auth_var auth_value auth_dir line client key count
+
+    auth_var="HSAUTH_$(printf '%s' "$service_name" | tr '-' '_')"
+    auth_value=$(printenv "$auth_var" 2>/dev/null || true)
+    [ -z "$auth_value" ] && return 0
+
+    auth_dir="${service_dir}/authorized_clients"
+    mkdir -p "$auth_dir" || {
+        echo "ERROR: Failed to create directory: $auth_dir" >&2
+        return 1
+    }
+    rm -f "$auth_dir"/*.auth || {
+        echo "ERROR: Failed to remove old client keys in: $auth_dir" >&2
+        return 1
+    }
+
+    count=0
+    while IFS= read -r line; do
+        # Trim surrounding whitespace
+        line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        case "$line" in
+            ''|'#'*) continue ;;
+        esac
+
+        client=${line%%:*}
+        key=${line#*:}
+        key=${key#descriptor:x25519:}
+
+        case "$client" in
+            ''|*[!a-zA-Z0-9_-]*)
+                echo "ERROR: ${auth_var}: invalid client name '$client' (letters, digits, - and _ only)" >&2
+                return 1
+                ;;
+        esac
+        if ! printf '%s' "$key" | grep -qE '^[A-Z2-7]{52}$'; then
+            echo "ERROR: ${auth_var}: client '$client' needs a base32 x25519 public key (52 characters A-Z, 2-7, no padding)" >&2
+            return 1
+        fi
+
+        printf 'descriptor:x25519:%s\n' "$key" > "${auth_dir}/${client}.auth" || {
+            echo "ERROR: Failed to write client key: ${auth_dir}/${client}.auth" >&2
+            return 1
+        }
+        count=$((count + 1))
+    done <<EOF
+$(printf '%s\n' "$auth_value" | tr -d '\000\r')
+EOF
+
+    # Set but without a single client: refuse rather than run the service open
+    if [ "$count" -eq 0 ]; then
+        echo "ERROR: ${auth_var} is set but lists no client" >&2
+        return 1
+    fi
+
+    echo "Client authorization for ${service_name}: ${count} client(s)"
+}
+
 # Function to create a hidden service configuration
 create_hidden_service() {
     local service_name=$1
@@ -171,7 +237,10 @@ create_hidden_service() {
     if [ -f "${service_dir}/private_key" ] || [ -f "${service_dir}/hs_ed25519_secret_key" ]; then
         echo "Found existing keys for hidden service: $service_name"
     fi
-    
+
+    # Client authorization keys (HSAUTH_<SERVICE_NAME>), before the permission fix below
+    write_client_auth "$service_name" "$service_dir" || return 1
+
     # Ensure proper permissions
     chown -R tor:tor "$service_dir" || {
         echo "ERROR: Failed to set ownership on: $service_dir" >&2

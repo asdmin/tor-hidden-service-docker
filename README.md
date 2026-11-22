@@ -229,6 +229,37 @@ Inspect the rendered config:
 docker exec tor-hidden-service cat /var/lib/tor/torrc
 ```
 
+### Client authorization
+
+With [client authorization](https://community.torproject.org/onion-services/advanced/client-auth/), a service's descriptor is encrypted to a list of client keys: without one of them a client cannot even find the service. `HSAUTH_<SERVICE>` lists the clients, one per line as `<client-name>:<public key>`:
+
+```yaml
+services:
+  tor:
+    image: ghcr.io/hundehausen/tor-hidden-service:latest
+    environment:
+      HS_SSH: sshd:22:22
+      HSAUTH_SSH: |
+        laptop:T24H4MDCEVW52VOR2WMCTO3N53THCPE4FAVID4A6DYAQGWESJAGA
+        phone:descriptor:x25519:FOUEX34UW5CQI3YUHMKMHGSBJCQU4KNOZIMCVUMPF3WOPF5RA44Q
+```
+
+- The key is the client's x25519 public key in base32 (52 characters, no `=` padding), alone or as `descriptor:x25519:<key>`.
+- At every start the entrypoint writes `/var/lib/tor/<service>/authorized_clients/<client-name>.auth`, after removing the `.auth` files left there from earlier starts. The variable is the complete list: a client removed from it loses access at the next start.
+- Unset or empty, `authorized_clients` is left as it is, so keys placed there by hand keep working.
+- Set without a single client, or with an invalid line, the container does not start.
+- Hyphens in service names become underscores (`HS_MY-API` → `HSAUTH_MY_API`), as for `HSTORRC_<SERVICE>`.
+
+Make a key pair on the client and keep the private key there (only the public key goes into `HSAUTH_<SERVICE>`):
+
+```bash
+openssl genpkey -algorithm x25519 -out client.pem
+# public key, for HSAUTH_<SERVICE>
+openssl pkey -in client.pem -pubout -outform DER | tail -c 32 | base32 | tr -d '='
+# private key, for the client's <onion address without .onion>:descriptor:x25519:<key> .auth_private file
+openssl pkey -in client.pem -outform DER | tail -c 32 | base32 | tr -d '='
+```
+
 ## 🛡️ Security
 
 ### Hardening Checklist
@@ -258,6 +289,7 @@ The entrypoint script validates all inputs:
 - **Service names** - Alphanumeric, hyphens, and underscores only (max 64 chars)
 - **Ports** - Numeric, range 1-65535
 - **Hostnames** - No shell metacharacters allowed
+- **Client authorization** - Client names alphanumeric, hyphens, and underscores; keys 52 base32 characters
 - **Path traversal** - Prevented via allowlist and path verification
 
 ## 🔑 Key Persistence
